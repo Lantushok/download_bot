@@ -1,0 +1,16 @@
+[Unit]
+Description=Telegram download bot (Prowlarr + Transmission)
+After=network-online.target docker.service transmission-daemon.service
+Wants=network-online.target
+
+[Service]
+User=andrew
+WorkingDirectory=/home/andrew/download-bot
+EnvironmentFile=/home/andrew/download-bot/deploy/pi.env
+EnvironmentFile=/home/andrew/download-bot/.env
+ExecStart=/home/andrew/download-bot/.venv/bin/python -m bot.main
+Restart=on-failure
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target
