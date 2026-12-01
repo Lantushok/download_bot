@@ -131,6 +131,9 @@ class Release:
     episode: int | None = None
     year: int | None = None
     bad: bool = False  # CAM / TS / screener
+    # http(s) links from Prowlarr that lead to a magnet or a .torrent file
+    links: tuple[str, ...] = ()
+    info_hash: str = ""
 
     @property
     def is_pack(self) -> bool:
@@ -210,17 +213,23 @@ def parse_release_name(name: str) -> dict:
 
 def release_from_prowlarr(item: dict) -> Release:
     cats = tuple(int(c.get("id", 0)) for c in item.get("categories") or [] if isinstance(c, dict))
+    # Prowlarr's "magnetUrl" is often its own http link that redirects to the magnet,
+    # so only real "magnet:" strings count as magnets; http links are resolved later.
+    magnet_url = item.get("magnetUrl") or ""
+    download_url = item.get("downloadUrl") or ""
+    guid = item.get("guid") or ""
+    magnet = next((u for u in (magnet_url, guid, download_url) if u.startswith("magnet:")), None)
     rel = Release(
         title=item.get("title") or "",
         size=int(item.get("size") or 0),
         seeders=int(item.get("seeders") or 0),
         indexer=item.get("indexer") or "?",
-        magnet=item.get("magnetUrl") or None,
-        download_url=item.get("downloadUrl") or None,
+        magnet=magnet,
+        download_url=download_url or None,
         categories=cats,
+        links=tuple(u for u in (magnet_url, download_url) if u.startswith(("http://", "https://"))),
+        info_hash=(item.get("infoHash") or "").strip(),
     )
-    if not rel.magnet and (item.get("guid") or "").startswith("magnet:"):
-        rel.magnet = item["guid"]
     for key, value in parse_release_name(rel.title).items():
         setattr(rel, key, value)
     return rel

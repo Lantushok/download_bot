@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from urllib.parse import quote, urljoin
 
 import httpx
 
@@ -13,16 +14,33 @@ log = logging.getLogger(__name__)
 MOVIES = 2000
 TV = 5000
 
+# Added to magnets built from a bare info hash, so peers are found without waiting for DHT.
+FALLBACK_TRACKERS = (
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+)
+
 
 class ProwlarrError(RuntimeError):
     pass
 
 
+def magnet_from_hash(info_hash: str, name: str) -> str:
+    trackers = "".join(f"&tr={quote(t, safe='')}" for t in FALLBACK_TRACKERS)
+    return f"magnet:?xt=urn:btih:{info_hash}&dn={quote(name)}{trackers}"
+
+
 class Prowlarr:
-    def __init__(self, url: str, api_key: str, timeout: float = 120):
+    def __init__(self, url: str, api_key: str, timeout: float = 120, transport: httpx.AsyncBaseTransport | None = None):
         self._url = url.rstrip("/")
         self._headers = {"X-Api-Key": api_key}
         self._timeout = timeout
+        self._transport = transport  # for tests
+
+    def _client(self, **kwargs) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=self._timeout, transport=self._transport, **kwargs)
 
     async def _search(self, client: httpx.AsyncClient, text: str, categories: list[int]) -> list[dict]:
         params: list[tuple[str, str]] = [("query", text), ("type", "search"), ("limit", "100")]
@@ -34,7 +52,7 @@ class Prowlarr:
 
     async def search(self, query: Query) -> list[Release]:
         categories = [TV] if query.is_tv else [MOVIES, TV]
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
+        async with self._client() as client:
             try:
                 items = await self._search(client, query.search_text(), categories)
                 # A plain "Title S05" text search misses some tracker naming styles;
@@ -47,25 +65,44 @@ class Prowlarr:
         log.info("search %r: %d raw results", query.search_text(), len(releases))
         return rank(query, releases)
 
+    async def _fetch(self, client: httpx.AsyncClient, url: str) -> str | bytes:
+        """Follow a Prowlarr/tracker link until it gives a magnet or .torrent bytes."""
+        for _ in range(6):
+            try:
+                resp = await client.get(url, headers=self._headers)
+            except httpx.HTTPError as exc:
+                raise ProwlarrError(f"посилання недоступне: {exc}") from exc
+            if resp.is_redirect:
+                location = resp.headers.get("location", "").strip()
+                if location.startswith("magnet:"):
+                    return location
+                if not location:
+                    break
+                url = urljoin(str(resp.url), location)
+                continue
+            if resp.status_code == 200:
+                body = resp.content.lstrip()
+                if body.startswith(b"magnet:"):
+                    return body.decode().strip()
+                if body.startswith(b"d"):  # bencoded .torrent
+                    return resp.content
+                raise ProwlarrError("трекер повернув сторінку замість торента")
+            raise ProwlarrError(f"HTTP {resp.status_code}")
+        raise ProwlarrError("забагато перенаправлень")
+
     async def resolve(self, rel: Release) -> str | bytes:
-        """Return a magnet link, or the .torrent file bytes."""
+        """Return a magnet link or the .torrent file bytes; never an http URL,
+        because Transmission can't follow a redirect to a magnet itself."""
         if rel.magnet:
             return rel.magnet
-        if not rel.download_url:
-            raise ProwlarrError("У цього релізу немає посилання")
-        url = rel.download_url
-        async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
-            for _ in range(5):
-                resp = await client.get(url, headers=self._headers)
-                if resp.is_redirect:
-                    location = resp.headers.get("location", "")
-                    if location.startswith("magnet:"):
-                        return location
-                    url = str(resp.next_request.url) if resp.next_request else location
-                    continue
-                if resp.status_code == 200 and resp.content:
-                    if resp.content.startswith(b"magnet:"):
-                        return resp.content.decode().strip()
-                    return resp.content
-                break
-        raise ProwlarrError(f"Не вдалося отримати торент ({resp.status_code})")
+        errors: list[str] = []
+        async with self._client(follow_redirects=False) as client:
+            for url in rel.links:
+                try:
+                    return await self._fetch(client, url)
+                except ProwlarrError as exc:
+                    log.warning("link failed for %s: %s", rel.title, exc)
+                    errors.append(str(exc))
+        if rel.info_hash:
+            return magnet_from_hash(rel.info_hash, rel.title)
+        raise ProwlarrError("не вдалося отримати торент: " + ("; ".join(errors) or "немає посилань"))
